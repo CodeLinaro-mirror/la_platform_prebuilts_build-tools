@@ -36,7 +36,7 @@ case "$UNAME_ARCH" in
 x86_64)
     ARCH='x86'
     ;;
-aarch64)
+aarch64 | arm64)
     ARCH="arm64"
     ;;
 *)
@@ -44,6 +44,15 @@ aarch64)
     exit 1
     ;;
 esac
+
+if [[ "$OS" = "darwin" ]]; then
+    # Arm darwin hosts can use x86 tools via rosetta 2.
+    # Currently, our builds for universal x86+arm binaries
+    # require building as if the host was x86, so keep using
+    # x86 here. However you can get native arm64 binary builds
+    # by removing this and making relatively few tweaks to soong.
+    ARCH="x86"
+fi
 
 build_soong=1
 build_asan=1
@@ -61,7 +70,7 @@ while getopts ":-:" opt; do
                 musl) use_musl=true; build_arm64_cross_musl=1; build_arm64_bootstrap_go=1 ;;
                 skip-go) unset build_go ;;
                 skip-soong) unset build_soong ;;
-                skip-soong-tests) skip_soong_tests=--skip-soong-tests ;;
+                skip-soong-tests) ;;
                 skip-asan) unset build_asan ;;
                 *) echo "Unknown option --${OPTARG}"; exit 1 ;;
             esac;;
@@ -79,7 +88,6 @@ elif [[ ${ARCH} = arm64 ]]; then
     unset build_java
     unset build_asan
     unset build_arm64_cross_musl
-    skip_soong_tests=--skip-soong-tests
 fi
 
 secondary_arch=""
@@ -106,6 +114,10 @@ fi
 # Use toybox and other prebuilts even outside of the build (test running, go, etc)
 export PATH=${TOP}/prebuilts/build-tools/path/${OS}-${ARCH}:$PATH
 
+# Split all soong variants by default.
+# This ensures that the musl variants are not missed from packaging.
+export SOONG_SPLIT_ALL_VARIANTS=true
+
 function release_config_json() {
     # Dump the release config in json.
     # `build-flag` is standalone, and can be used instead of `release-config`.
@@ -128,9 +140,7 @@ if [ -n "${build_soong}" ]; then
     ${cross_compile}
     "HostMusl": $use_musl,
     "StripByDefault": true,
-    "BuildFlags": {
-        $(release_config_json| sed '2,$s/^/        /')
-    },
+    $(release_config_json| sed '2,$s/^/    /; $s/$/,/')
     "VendorVars": {
         "cpython3": {
             "force_build_host": "true"
@@ -151,6 +161,15 @@ EOF
     else
         mv -f ${SOONG_OUT}/soong.variables.tmp ${SOONG_OUT}/soong.variables
     fi
+
+    # soong_ui needs a copy of the release config variables because
+    # --skip-config prevents getting them from the product config.
+cat > ${SOONG_OUT}/soong_ui.release_config.json <<EOF
+{
+    $(release_config_json| sed '2,$s/^/    /')
+}
+EOF
+
     SOONG_GO_BINARIES=(
         bpfmt
         go_extractor
@@ -165,9 +184,11 @@ EOF
         aconfig
         acp
         aidl
+        bash
         bison
         bloaty
         brotli
+        build_sdk_bin
         bzip2
         ckati
         edit_monitor
@@ -264,7 +285,8 @@ EOF
     fi
 
     # Build everything
-    build/soong/soong_ui.bash --make-mode --soong-only --skip-config ${skip_soong_tests} \
+    build/soong/soong_ui.bash --make-mode --soong-only --skip-config \
+        --release-config-json=${SOONG_OUT}/soong_ui.release_config.json \
         ${go_binaries} \
         ${binaries} \
         ${cross_binaries} \
@@ -371,7 +393,7 @@ EOF
         rm -rf ${SOONG_HOST_OUT}
 
         # Build everything with ASAN
-        build/soong/soong_ui.bash --make-mode --soong-only --skip-config ${skip_soong_tests} \
+        build/soong/soong_ui.bash --make-mode --soong-only --skip-config \
             ${asan_binaries} \
             ${SOONG_HOST_OUT}/nativetest64/ninja_test/ninja_test \
             ${SOONG_HOST_OUT}/nativetest64/ckati_find_test/ckati_find_test
@@ -403,10 +425,6 @@ EOF
     fi
 fi
 
-if [ -z "${skip_soong_tests}" ]; then
-    build/soong/scripts/run-soong-tests-with-go-tools.sh
-fi
-
 # Go
 if [ -n "${build_go}" ]; then
     GO_OUT=${OUT_DIR}/obj/go
@@ -428,7 +446,10 @@ if [ -n "${build_go}" ]; then
                 export CGO_CPPFLAGS="--sysroot ${glibc_dir}/sysroot/"
                 export CGO_CXXFLAGS="--sysroot ${glibc_dir}/sysroot/"
                 export CGO_LDFLAGS="--sysroot ${glibc_dir}/sysroot/ -B ${glibc_dir}/lib/gcc/x86_64-linux/4.8.3 -L ${glibc_dir}/lib/gcc/x86_64-linux/4.8.3 -L ${glibc_dir}/x86_64-linux/lib64"
-                export CGO_ENABLED=1
+                # Set CGO_ENABLED=0 so that the resulting toolchain doesn't default
+                # to building with CGO enabled.
+                export CGO_ENABLED=0
+                cgo_supported=1
             fi
         fi
         cd ${GO_OUT}/src
@@ -440,8 +461,8 @@ if [ -n "${build_go}" ]; then
         ./make.bash
         rm -rf ../pkg/bootstrap
         rm -rf ../pkg/obj
-        if [ "${CGO_ENABLED}" = "1" ]; then
-            GOROOT=$(pwd)/.. ../bin/go install -race std
+        if [ "${cgo_supported}" = "1" ]; then
+            GOROOT=$(pwd)/.. CGO_ENABLED=1 ../bin/go install -race std
         fi
     )
     ${SOONG_OUT}/dist/bin/soong_zip -o ${OUT_DIR}/go.zip -C ${GO_OUT} -D ${GO_OUT}
